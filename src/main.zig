@@ -5,6 +5,7 @@ const discovery = @import("discovery");
 const target = @import("target");
 const app = @import("app");
 const tui = @import("render_tui");
+const names = @import("names");
 
 /// Custom panic handler: restore the terminal before printing the panic message
 /// and stack trace, so the output is readable and the shell is not left broken.
@@ -67,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
     defer boot.deinit();
 
     const ns = c.namespace orelse boot.namespace;
+    try names.validate(ns);
 
     const resolved_pod_workload: ?[]const u8 = switch (c.kind) {
         .deployment => null,

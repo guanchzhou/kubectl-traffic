@@ -63,6 +63,7 @@ pub fn build(b: *std.Build) void {
 
     const bootstrap_mod = b.createModule(.{ .root_source_file = b.path("src/bootstrap.zig"), .target = target, .optimize = optimize });
     bootstrap_mod.addImport("klient", klient_mod);
+    bootstrap_mod.addImport("names", names_mod);
 
     const target_mod = b.createModule(.{ .root_source_file = b.path("src/target.zig"), .target = target, .optimize = optimize });
     target_mod.addImport("cli", cli_mod);
@@ -84,6 +85,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("target", target_mod);
     exe.root_module.addImport("app", app_mod);
     exe.root_module.addImport("render_tui", tui_mod);
+    exe.root_module.addImport("names", names_mod);
     b.installArtifact(exe);
 
     const tests = b.addTest(.{
@@ -105,6 +107,7 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addImport("render_line", line_mod);
     tests.root_module.addImport("render_table", table_mod);
     tests.root_module.addImport("render_graph", graph_mod);
+    tests.root_module.addImport("render_tui", tui_mod);
     tests.root_module.addImport("discovery", discovery_mod);
     tests.root_module.addImport("bootstrap", bootstrap_mod);
     tests.root_module.addImport("app", app_mod);

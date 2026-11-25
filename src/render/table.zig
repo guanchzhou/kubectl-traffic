@@ -13,7 +13,8 @@ fn dupSpan(a: std.mem.Allocator, text: []const u8, color: line.Color) !Span {
 }
 
 fn header(a: std.mem.Allocator, title: []const u8) !StyledLine {
-    var spans = try a.alloc(Span, 1);
+    const spans = try a.alloc(Span, 1);
+    errdefer a.free(spans);
     spans[0] = try dupSpan(a, title, .cyan);
     return .{ .spans = spans };
 }
@@ -31,12 +32,22 @@ fn peerRow(a: std.mem.Allocator, p: *model.Peer, max_rate: f64) !StyledLine {
     const p99_s = try fmtmod.latencyMs(&p99buf, p.p99_ms);
     const pct_s = try fmtmod.percent(&pctbuf, p.successPercent());
 
-    var spans = try a.alloc(Span, 6);
+    const spans = try a.alloc(Span, 6);
+    var filled: usize = 0;
+    errdefer {
+        for (spans[0..filled]) |s| a.free(s.text);
+        a.free(spans);
+    }
     spans[0] = try dupSpan(a, p.name, .default);
+    filled = 1;
     spans[1] = try dupSpan(a, rate_s, .default);
+    filled = 2;
     spans[2] = try dupSpan(a, trend, .dim);
+    filled = 3;
     spans[3] = try dupSpan(a, load, .cyan);
+    filled = 4;
     spans[4] = try dupSpan(a, pct_s, line.colorForHealth(fmtmod.health(p.successPercent())));
+    filled = 5;
     spans[5] = try dupSpan(a, p99_s, .default);
     return .{ .spans = spans };
 }
@@ -54,11 +65,13 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel) ![]StyledLine {
     const dirs = [_]model.Direction{ .inbound, .outbound };
     const titles = [_][]const u8{ "INBOUND", "OUTBOUND" };
     for (dirs, titles) |dir, title| {
-        try lines.append(a, try header(a, title));
+        try lines.ensureUnusedCapacity(a, 1);
+        lines.appendAssumeCapacity(try header(a, title));
         const max_rate = m.totalRate(dir);
         for (m.peers.items) |p| {
             if (p.dir != dir) continue;
-            try lines.append(a, try peerRow(a, p, max_rate));
+            try lines.ensureUnusedCapacity(a, 1);
+            lines.appendAssumeCapacity(try peerRow(a, p, max_rate));
         }
     }
     return lines.toOwnedSlice(a);

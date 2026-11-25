@@ -109,25 +109,39 @@ pub const TrafficModel = struct {
     }
 
     pub fn setRate(self: *TrafficModel, dir: Direction, name: []const u8, ns: []const u8, v: f64) !void {
+        if (!std.math.isFinite(v)) return;
         (try self.getOrCreate(dir, name, ns)).req_per_s = v;
     }
 
     pub fn setErrorRate(self: *TrafficModel, dir: Direction, name: []const u8, ns: []const u8, v: f64) !void {
+        if (!std.math.isFinite(v)) return;
         (try self.getOrCreate(dir, name, ns)).err_per_s = v;
     }
 
     /// Accumulate request and 5xx rates; used when one query returns several
     /// series per peer (e.g. split by response class).
     pub fn addRates(self: *TrafficModel, dir: Direction, name: []const u8, ns: []const u8, req: f64, err: f64) !void {
+        const req_ok = std.math.isFinite(req);
+        const err_ok = std.math.isFinite(err);
+        if (!req_ok and !err_ok) return;
         const p = try self.getOrCreate(dir, name, ns);
-        p.req_per_s += req;
-        p.err_per_s += err;
+        if (req_ok) {
+            const next = p.req_per_s + req;
+            if (std.math.isFinite(next)) p.req_per_s = next;
+        }
+        if (err_ok) {
+            const next = p.err_per_s + err;
+            if (std.math.isFinite(next)) p.err_per_s = next;
+        }
     }
 
     pub fn setLatency(self: *TrafficModel, dir: Direction, name: []const u8, ns: []const u8, p50: f64, p99: f64) !void {
+        const p50_ok = std.math.isFinite(p50);
+        const p99_ok = std.math.isFinite(p99);
+        if (!p50_ok and !p99_ok) return;
         const p = try self.getOrCreate(dir, name, ns);
-        p.p50_ms = p50;
-        p.p99_ms = p99;
+        if (p50_ok) p.p50_ms = p50;
+        if (p99_ok) p.p99_ms = p99;
     }
 
     pub fn peer(self: *TrafficModel, dir: Direction, name: []const u8) ?*Peer {
@@ -182,7 +196,10 @@ pub const TrafficModel = struct {
         for (self.peers.items) |p| if (p.dir == dir) try list.append(allocator, p);
         std.mem.sort(*Peer, list.items, {}, struct {
             fn lt(_: void, a: *Peer, b: *Peer) bool {
-                return a.req_per_s > b.req_per_s;
+                const af = std.math.isFinite(a.req_per_s);
+                const bf = std.math.isFinite(b.req_per_s);
+                if (af and bf) return a.req_per_s > b.req_per_s;
+                return af and !bf;
             }
         }.lt);
         const take = @min(n, list.items.len);

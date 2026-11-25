@@ -93,6 +93,29 @@ pub fn formatTitle(a: std.mem.Allocator, kind: []const u8, name: []const u8, ns:
     return std.fmt.allocPrint(a, "{s}/{s} . ns:{s}", .{ kind, name, ns });
 }
 
+fn monotonicNowMs() u64 {
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    if (ts.sec < 0) return 0;
+    const sec_ms = std.math.mul(u64, @intCast(ts.sec), std.time.ms_per_s) catch return std.math.maxInt(u64);
+    const nsec_ms: u64 = if (ts.nsec > 0) @intCast(@divTrunc(ts.nsec, std.time.ns_per_ms)) else 0;
+    return sec_ms +| nsec_ms;
+}
+
+/// Wait out the full refresh `interval_ms`, returning `.quit` immediately on
+/// quit keypresses while throttling non-quit keypresses so holding a key never
+/// floods Prometheus with queries.
+pub fn waitForNextTick(poller: anytype, interval_ms: u64, nowMs: *const fn () u64) !tui_mod.Key {
+    if (interval_ms == 0) return poller.poll(0);
+    const deadline = nowMs() +| interval_ms;
+    while (true) {
+        const now = nowMs();
+        if (now >= deadline) return .none;
+        const remaining = deadline - now;
+        if (try poller.poll(remaining) == .quit) return .quit;
+    }
+}
+
 /// Live poll loop: collect → render → paint → wait for keypress or interval.
 /// Exits cleanly on 'q' or Ctrl-C. A failed refresh keeps the last values on
 /// screen and reports the error in the status line.
@@ -109,7 +132,7 @@ pub fn run(
     var m = model.TrafficModel.init(allocator, 32);
     defer m.deinit();
 
-    var tui = try tui_mod.Tui.init();
+    var tui = try tui_mod.Tui.initWithAllocator(allocator);
     defer tui.deinit();
 
     var last_err: ?anyerror = null;
@@ -129,7 +152,7 @@ pub fn run(
         else
             null;
         try tui.paint(g, t, title, status);
-        if (try tui.poll(interval_ms) == .quit) break;
+        if (try waitForNextTick(&tui, interval_ms, monotonicNowMs) == .quit) break;
     }
 }
 
@@ -155,19 +178,70 @@ pub fn runOnce(
     try tui_mod.printFrame(g, t, title);
 }
 
-/// Join p50 and p99 vectors by peer and store both latencies.
+const PeerKey = struct {
+    name: []const u8,
+    ns: []const u8,
+};
+
+const PeerKeyContext = struct {
+    pub fn hash(_: @This(), k: PeerKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(k.name);
+        h.update(&.{0});
+        h.update(k.ns);
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: PeerKey, b: PeerKey) bool {
+        return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.ns, b.ns);
+    }
+};
+
+const LatencyPair = struct {
+    p50: f64 = 0,
+    p99: f64 = 0,
+    has_p50: bool = false,
+    has_p99: bool = false,
+};
+
+/// Join p50 and p99 vectors by peer in O(N + M) and store finite latencies,
+/// including peers present only in `v99`.
 pub fn applyLatency(m: *model.TrafficModel, dir: model.Direction, v50: *prom.Vector, v99: *prom.Vector) !void {
     const name_label = if (dir == .inbound) "source_workload" else "destination_workload";
     const ns_label = if (dir == .inbound) "source_workload_namespace" else "destination_workload_namespace";
+
+    var joined = std.HashMap(PeerKey, LatencyPair, PeerKeyContext, std.hash_map.default_max_load_percentage).init(m.allocator);
+    defer joined.deinit();
+
     for (v50.samples) |s| {
+        if (!std.math.isFinite(s.value)) continue;
         const name = s.labels.get(name_label) orelse continue;
         const pns = s.labels.get(ns_label) orelse "";
-        var p99: f64 = 0;
-        for (v99.samples) |s2| {
-            const n2 = s2.labels.get(name_label) orelse "";
-            const ns2 = s2.labels.get(ns_label) orelse "";
-            if (std.mem.eql(u8, n2, name) and std.mem.eql(u8, ns2, pns)) p99 = s2.value;
-        }
-        try m.setLatency(dir, name, pns, s.value, p99);
+        const gop = try joined.getOrPut(.{ .name = name, .ns = pns });
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.p50 = s.value;
+        gop.value_ptr.has_p50 = true;
+    }
+
+    for (v99.samples) |s| {
+        if (!std.math.isFinite(s.value)) continue;
+        const name = s.labels.get(name_label) orelse continue;
+        const pns = s.labels.get(ns_label) orelse "";
+        const gop = try joined.getOrPut(.{ .name = name, .ns = pns });
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.p99 = s.value;
+        gop.value_ptr.has_p99 = true;
+    }
+
+    var it = joined.iterator();
+    while (it.next()) |entry| {
+        const pair = entry.value_ptr.*;
+        try m.setLatency(
+            dir,
+            entry.key_ptr.name,
+            entry.key_ptr.ns,
+            if (pair.has_p50) pair.p50 else 0,
+            if (pair.has_p99) pair.p99 else 0,
+        );
     }
 }

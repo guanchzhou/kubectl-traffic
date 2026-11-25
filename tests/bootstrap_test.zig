@@ -51,3 +51,33 @@ test "insecure-skip-tls-verify is rejected with a clear message" {
     try std.testing.expect(std.mem.indexOf(u8, bootstrap.unsupportedMessage(error.InsecureSkipVerifyUnsupported).?, "kubectl proxy") != null);
     try std.testing.expect(bootstrap.unsupportedMessage(error.OutOfMemory) == null);
 }
+
+test "decodeCaCertData strips embedded CR/LF/space/tab whitespace from multiline base64" {
+    const raw_pem = "-----BEGIN CERTIFICATE-----\nMIIB1234567890abcdef\n-----END CERTIFICATE-----";
+    var b64_buf: [256]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, raw_pem);
+
+    // Insert line breaks, tabs, and spaces every 12 chars.
+    var wrapped: std.ArrayList(u8) = .empty;
+    defer wrapped.deinit(std.testing.allocator);
+    try wrapped.appendSlice(std.testing.allocator, "  \r\n");
+    for (b64, 0..) |ch, i| {
+        try wrapped.append(std.testing.allocator, ch);
+        if (i % 12 == 11) try wrapped.appendSlice(std.testing.allocator, "\r\n\t ");
+    }
+    try wrapped.appendSlice(std.testing.allocator, "\n");
+
+    const decoded = try bootstrap.decodeCaCertData(std.testing.allocator, wrapped.items);
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings(raw_pem, decoded);
+}
+
+test "resolveNamespace validates kubeconfig namespace with DNS-1123 rules" {
+    try std.testing.expectEqualStrings("default", try bootstrap.resolveNamespace(null));
+    try std.testing.expectEqualStrings("prod-us-east-1", try bootstrap.resolveNamespace("prod-us-east-1"));
+
+    try std.testing.expectError(error.InvalidName, bootstrap.resolveNamespace(""));
+    try std.testing.expectError(error.InvalidName, bootstrap.resolveNamespace("../kube-system"));
+    try std.testing.expectError(error.InvalidName, bootstrap.resolveNamespace("Prod"));
+    try std.testing.expectError(error.InvalidName, bootstrap.resolveNamespace("bad ns"));
+}

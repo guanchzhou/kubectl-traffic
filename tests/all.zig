@@ -15,6 +15,7 @@ comptime {
     _ = @import("app_test.zig");
     _ = @import("sanitize_test.zig");
     _ = @import("names_test.zig");
+    _ = @import("tui_test.zig");
     // Live integration test — self-skips when KT_LIVE env var is unset.
     _ = @import("integration_live.zig");
 }

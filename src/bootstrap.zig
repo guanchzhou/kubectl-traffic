@@ -1,5 +1,6 @@
 const std = @import("std");
 const klient = @import("klient");
+const names = @import("names");
 
 // Canonical type alias — Kubeconfig is now re-exported from klient alongside
 // KubeconfigParser so callers don't need to reach into the internal module.
@@ -79,17 +80,32 @@ pub const Bootstrapped = struct {
     }
 };
 
-/// Decode kubeconfig `certificate-authority-data` (base64 PEM) into raw PEM bytes,
-/// or dupe raw PEM if already PEM-armored. Caller owns the returned slice.
+/// Resolve and validate a kubeconfig-derived namespace (defaulting to "default").
+pub fn resolveNamespace(ns: ?[]const u8) error{InvalidName}![]const u8 {
+    const resolved = ns orelse "default";
+    try names.validate(resolved);
+    return resolved;
+}
+
+/// Decode kubeconfig `certificate-authority-data` (base64 PEM, including
+/// whitespace-wrapped PEM base64) into raw PEM bytes, or dupe raw PEM if
+/// already PEM-armored. Caller owns the returned slice.
 pub fn decodeCaCertData(allocator: std.mem.Allocator, ca_data: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, ca_data, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "-----BEGIN")) {
         return allocator.dupe(u8, trimmed);
     }
-    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(trimmed);
+    var stripped = try std.ArrayList(u8).initCapacity(allocator, trimmed.len);
+    defer stripped.deinit(allocator);
+    for (trimmed) |ch| {
+        if (ch == '\r' or ch == '\n' or ch == ' ' or ch == '\t') continue;
+        stripped.appendAssumeCapacity(ch);
+    }
+    const clean = stripped.items;
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(clean);
     const decoded = try allocator.alloc(u8, decoded_len);
     errdefer allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, trimmed);
+    try std.base64.standard.Decoder.decode(decoded, clean);
     return decoded;
 }
 
@@ -191,7 +207,7 @@ pub fn fromKubeconfig(
     // `namespace` (line: `try allocator.dupe(u8, config.namespace orelse "default")`).
     // Those fields are therefore safe after exec_cred is deinit'd and regardless
     // of the lifetime of kc.
-    const ns = context.namespace orelse "default";
+    const ns = try resolveNamespace(context.namespace);
 
     const client = try klient.K8sClient.init(allocator, io, .{
         .server = cluster.server,
@@ -213,7 +229,7 @@ pub fn fromKubeconfig(
 ///
 /// No kubeconfig is parsed, no token is used, no TLS is configured.
 /// `server_url` is typically "http://127.0.0.1:8001".
-/// `namespace` is used as-is (caller supplies a default if needed).
+/// `namespace` is validated as a DNS-1123 label/subdomain.
 ///
 /// Callers own the returned `Bootstrapped` and must call `boot.deinit()`.
 pub fn fromServer(
@@ -222,6 +238,7 @@ pub fn fromServer(
     server_url: []const u8,
     namespace: []const u8,
 ) !Bootstrapped {
+    try names.validate(namespace);
     const client = try klient.K8sClient.init(allocator, io, .{
         .server = server_url,
         .token = null,

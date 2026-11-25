@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1 - 2026-11-25
+
+- Make `g_active` atomic for safe signal-handler and TUI state coordination.
+- Restore terminal state via `errdefer` if `Tui.init` fails midway.
+- Retry terminal writes on `EINTR`.
+- Render each frame in a single synchronized buffered write to eliminate full-screen flicker.
+- Guard float formatting against non-finite and oversized values to prevent `NoSpaceLeft` errors.
+- Fix memory leaks on allocation failure paths in `table.zig`.
+- Truncate peer names on UTF-8 codepoint boundaries.
+- Filter non-finite values in `TrafficModel` and use a total order in `topN`.
+- Switch `applyLatency` to an O(N+M) join that preserves `p99`-only peers.
+- Throttle the keypress refresh loop.
+- Validate kubeconfig namespaces against DNS-1123 rules.
+- Tolerate whitespace when base64-decoding kubeconfig CA certificate data.
+
 ## 0.2.0 - 2026-10-27
 
 - Add the `klient_h2` build option (default false), forwarded to zig-klient as `h2`. A consumer that builds zig-klient with its HTTP/2 list client passes the same value so both share one `klient` module. Requires zig-klient 0.9.0 or later.

@@ -11,22 +11,21 @@ pub const Key = enum { quit, none };
 
 // File-scope globals for panic/signal restore.  Written only in init(), cleared
 // in deinit() so double-restore is a no-op.
-var g_active: bool = false;
+var g_active: std.atomic.Value(bool) = .init(false);
 var g_orig_termios: ?std.posix.termios = null;
 var g_in_fd: std.posix.fd_t = undefined;
 
 /// Best-effort terminal restore called from the custom panic handler.
 /// Safe to call when no TUI is active (g_active == false → returns immediately).
 pub fn restoreOnPanic() void {
-    if (!g_active) return;
-    // Show cursor + leave alt screen.
-    _ = std.c.write(std.posix.STDOUT_FILENO, "\x1b[?25h\x1b[?1049l", 14);
+    if (!g_active.swap(false, .acq_rel)) return;
+    // Show cursor + end synchronized update (if active) + leave alt screen.
+    _ = std.c.write(std.posix.STDOUT_FILENO, "\x1b[?2026l\x1b[?25h\x1b[?1049l", 22);
     if (g_orig_termios) |o| std.posix.tcsetattr(g_in_fd, .FLUSH, o) catch {};
-    g_active = false;
 }
 
 pub fn isActive() bool {
-    return g_active;
+    return g_active.load(.acquire);
 }
 
 fn handleTermSignal(sig: std.posix.SIG) callconv(.c) void {
@@ -49,6 +48,29 @@ fn installSignalHandlers() void {
     std.posix.sigaction(.HUP, &act, null);
 }
 
+fn appendSanitized(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var buf: [line.max_span_len]u8 = undefined;
+    try out.appendSlice(allocator, line.sanitizeInto(&buf, text));
+}
+
+fn appendStyledLines(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    lines_slice: []const line.StyledLine,
+    eol: []const u8,
+) !void {
+    for (lines_slice) |ln| {
+        for (ln.spans) |s| {
+            try out.appendSlice(allocator, "\x1b[");
+            try out.appendSlice(allocator, colorCode(s.color));
+            try out.append(allocator, 'm');
+            try out.appendSlice(allocator, s.text);
+            try out.appendSlice(allocator, "\x1b[0m ");
+        }
+        try out.appendSlice(allocator, eol);
+    }
+}
+
 fn writeSanitized(fd: std.posix.fd_t, text: []const u8) !void {
     var buf: [line.max_span_len]u8 = undefined;
     try writeAllRaw(fd, line.sanitizeInto(&buf, text));
@@ -65,13 +87,44 @@ fn colorCode(c: line.Color) []const u8 {
     };
 }
 
-fn writeAllRaw(fd: std.posix.fd_t, bytes: []const u8) !void {
+pub fn writeAllRaw(fd: std.posix.fd_t, bytes: []const u8) !void {
     var written: usize = 0;
     while (written < bytes.len) {
         const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
-        if (n < 0) return error.WriteFailed;
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
         written += @intCast(n);
     }
+}
+
+/// Format an entire TUI frame into `out` using synchronized output
+/// (`\x1b[?2026h`...`\x1b[?2026l`), cursor home (`\x1b[H`), per-line erase
+/// (`\x1b[K`), and trailing-screen erase (`\x1b[J`) without full-screen clear.
+pub fn formatFrame(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    graph_lines: []const line.StyledLine,
+    table_lines: []const line.StyledLine,
+    title: []const u8,
+    status: ?[]const u8,
+) !void {
+    out.clearRetainingCapacity();
+    try out.appendSlice(allocator, "\x1b[?2026h\x1b[H");
+    try appendSanitized(allocator, out, title);
+    try out.appendSlice(allocator, "\x1b[K\r\n");
+    if (status) |s| {
+        try out.appendSlice(allocator, "\x1b[31m");
+        try appendSanitized(allocator, out, s);
+        try out.appendSlice(allocator, "\x1b[0m");
+    }
+    try out.appendSlice(allocator, "\x1b[K\r\n");
+    try appendStyledLines(allocator, out, graph_lines, "\x1b[K\r\n");
+    try out.appendSlice(allocator, "\x1b[K\r\n");
+    try appendStyledLines(allocator, out, table_lines, "\x1b[K\r\n");
+    try out.appendSlice(allocator, "\x1b[J\x1b[?2026l");
 }
 
 /// Print a single frame to stdout in plain mode (no alt-screen, no raw mode).
@@ -106,12 +159,19 @@ pub fn printFrame(graph_lines: []const line.StyledLine, table_lines: []const lin
 }
 
 pub const Tui = struct {
+    allocator: std.mem.Allocator,
+    frame_buf: std.ArrayList(u8) = .empty,
     out_fd: std.posix.fd_t,
     in_fd: std.posix.fd_t,
     orig_termios: ?std.posix.termios = null,
 
     pub fn init() !Tui {
+        return initWithAllocator(std.heap.page_allocator);
+    }
+
+    pub fn initWithAllocator(allocator: std.mem.Allocator) !Tui {
         var t = Tui{
+            .allocator = allocator,
             .out_fd = std.posix.STDOUT_FILENO,
             .in_fd = std.posix.STDIN_FILENO,
         };
@@ -130,10 +190,12 @@ pub const Tui = struct {
             raw.cc[@backingInt(std.posix.V.TIME)] = 0;
             try std.posix.tcsetattr(t.in_fd, .FLUSH, raw);
         }
+        // Restore raw mode / alt screen if anything after tcsetattr fails.
+        errdefer t.deinit();
         // Arm the file-scope globals so the panic/signal handlers can restore state.
         g_orig_termios = t.orig_termios;
         g_in_fd = t.in_fd;
-        g_active = true;
+        g_active.store(true, .release);
         installSignalHandlers();
         try t.writeAll("\x1b[?1049h\x1b[?25l"); // alt screen + hide cursor
         return t;
@@ -142,20 +204,16 @@ pub const Tui = struct {
     pub fn deinit(self: *Tui) void {
         // Clear the panic-restore flag first so that, if writeAll somehow panics,
         // the panic handler still has a consistent view.
-        g_active = false;
-        self.writeAll("\x1b[?25h\x1b[?1049l") catch {}; // show cursor + leave alt screen
+        g_active.store(false, .release);
+        self.writeAll("\x1b[?2026l\x1b[?25h\x1b[?1049l") catch {}; // show cursor + leave alt screen
         if (self.orig_termios) |orig| {
             std.posix.tcsetattr(self.in_fd, .FLUSH, orig) catch {};
         }
+        self.frame_buf.deinit(self.allocator);
     }
 
     fn writeAll(self: *Tui, bytes: []const u8) !void {
-        var written: usize = 0;
-        while (written < bytes.len) {
-            const n = std.c.write(self.out_fd, bytes.ptr + written, bytes.len - written);
-            if (n < 0) return error.WriteFailed;
-            written += @intCast(n);
-        }
+        return writeAllRaw(self.out_fd, bytes);
     }
 
     /// Non-blocking poll: wait up to timeout_ms for a keypress.
@@ -177,20 +235,6 @@ pub const Tui = struct {
         return .none;
     }
 
-    fn paintLines(self: *Tui, lines_slice: []const line.StyledLine) !void {
-        for (lines_slice) |ln| {
-            for (ln.spans) |s| {
-                try self.writeAll("\x1b[");
-                try self.writeAll(colorCode(s.color));
-                try self.writeAll("m");
-                try self.writeAll(s.text);
-                try self.writeAll("\x1b[0m");
-                try self.writeAll(" ");
-            }
-            try self.writeAll("\r\n");
-        }
-    }
-
     pub fn paint(
         self: *Tui,
         graph_lines: []const line.StyledLine,
@@ -198,17 +242,7 @@ pub const Tui = struct {
         title: []const u8,
         status: ?[]const u8,
     ) !void {
-        try self.writeAll("\x1b[2J\x1b[H"); // clear screen + cursor home
-        try writeSanitized(self.out_fd, title);
-        try self.writeAll("\r\n");
-        if (status) |s| {
-            try self.writeAll("\x1b[31m");
-            try writeSanitized(self.out_fd, s);
-            try self.writeAll("\x1b[0m");
-        }
-        try self.writeAll("\r\n");
-        try self.paintLines(graph_lines);
-        try self.writeAll("\r\n");
-        try self.paintLines(table_lines);
+        try formatFrame(self.allocator, &self.frame_buf, graph_lines, table_lines, title, status);
+        try self.writeAll(self.frame_buf.items);
     }
 };

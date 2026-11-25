@@ -22,29 +22,48 @@ fn freePartial(a: std.mem.Allocator, items: []StyledLine) void {
 
 const NAME_CAP: usize = 34;
 
+pub const TruncatedUtf8 = struct {
+    slice: []const u8,
+    cols: usize,
+};
+
+/// Truncate `text` to at most `max_cols` UTF-8 codepoints without splitting a
+/// multi-byte sequence. Invalid lead bytes advance by 1 byte cleanly.
+pub fn truncateUtf8(text: []const u8, max_cols: usize) TruncatedUtf8 {
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < text.len and cols < max_cols) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (i + seq_len > text.len) break;
+        i += seq_len;
+        cols += 1;
+    }
+    return .{ .slice = text[0..i], .cols = cols };
+}
+
 fn pad(a: std.mem.Allocator, list: *std.ArrayList(u8), c: u8, n: usize) !void {
     var i: usize = 0;
     while (i < n) : (i += 1) try list.append(a, c);
 }
 
 fn appendLeft(a: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    const n = @min(text.len, width);
-    try list.appendSlice(a, text[0..n]);
-    try pad(a, list, ' ', width - n);
+    const t = truncateUtf8(text, width);
+    try list.appendSlice(a, t.slice);
+    try pad(a, list, ' ', width - t.cols);
 }
 
 fn appendRight(a: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    const n = @min(text.len, width);
-    try pad(a, list, ' ', width - n);
-    try list.appendSlice(a, text[0..n]);
+    const t = truncateUtf8(text, width);
+    try pad(a, list, ' ', width - t.cols);
+    try list.appendSlice(a, t.slice);
 }
 
 fn appendCenter(a: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    const n = @min(text.len, width);
-    const left = (width - n) / 2;
+    const t = truncateUtf8(text, width);
+    const left = (width - t.cols) / 2;
     try pad(a, list, ' ', left);
-    try list.appendSlice(a, text[0..n]);
-    try pad(a, list, ' ', width - n - left);
+    try list.appendSlice(a, t.slice);
+    try pad(a, list, ' ', width - t.cols - left);
 }
 
 const HBAR = "\u{2500}"; // ─
@@ -75,7 +94,7 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel, target: []const u8, 
     var rate_w: usize = 1;
     var rb: [16]u8 = undefined;
     for (in) |p| {
-        name_w = @max(name_w, @min(p.name.len, NAME_CAP));
+        name_w = @max(name_w, truncateUtf8(p.name, NAME_CAP).cols);
         const rs = try fmtmod.rate(&rb, p.req_per_s);
         rate_w = @max(rate_w, rs.len);
     }
@@ -87,9 +106,14 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel, target: []const u8, 
     const box_left_col = left_w + arrow_cols;
 
     // ---- box interior width ----
+    var in_tot_b: [16]u8 = undefined;
+    var out_tot_b: [16]u8 = undefined;
+    const in_tot_s = try fmtmod.rate(&in_tot_b, m.totalRate(.inbound));
+    const out_tot_s = try fmtmod.rate(&out_tot_b, m.totalRate(.outbound));
     var tb: [96]u8 = undefined;
-    const totals = try std.fmt.bufPrint(&tb, "{d:.1} in / {d:.1} out r/s", .{ m.totalRate(.inbound), m.totalRate(.outbound) });
-    var bw: usize = @max(target.len, totals.len) + 2;
+    const totals = try std.fmt.bufPrint(&tb, "{s} in / {s} out r/s", .{ in_tot_s, out_tot_s });
+    const target_cols = truncateUtf8(target, target.len).cols;
+    var bw: usize = @max(target_cols, totals.len) + 2;
     if (bw < 10) bw = 10;
 
     // ---- rows: enough for inbound, outbound, and box content (name + totals) ----
@@ -106,7 +130,8 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel, target: []const u8, 
         var i: usize = 0;
         while (i < bw) : (i += 1) try t.appendSlice(a, HBAR);
         try t.appendSlice(a, TR);
-        try lines.append(a, try lineOf(a, t.items, .cyan));
+        try lines.ensureUnusedCapacity(a, 1);
+        lines.appendAssumeCapacity(try lineOf(a, t.items, .cyan));
     }
 
     // ---- body rows ----
@@ -154,14 +179,15 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel, target: []const u8, 
             try b.appendSlice(a, HBAR);
             try b.appendSlice(a, RARROW);
             try b.append(a, ' ');
-            try b.appendSlice(a, p.name[0..@min(p.name.len, NAME_CAP)]);
+            try b.appendSlice(a, truncateUtf8(p.name, NAME_CAP).slice);
             try b.append(a, ' ');
             const rs = try fmtmod.rate(&rb, p.req_per_s);
             try b.appendSlice(a, rs);
             try b.appendSlice(a, " r/s");
         }
 
-        try lines.append(a, try lineOf(a, b.items, .default));
+        try lines.ensureUnusedCapacity(a, 1);
+        lines.appendAssumeCapacity(try lineOf(a, b.items, .default));
     }
 
     // ---- bottom border ----
@@ -173,14 +199,16 @@ pub fn render(a: std.mem.Allocator, m: *model.TrafficModel, target: []const u8, 
         var i: usize = 0;
         while (i < bw) : (i += 1) try t.appendSlice(a, HBAR);
         try t.appendSlice(a, BR);
-        try lines.append(a, try lineOf(a, t.items, .cyan));
+        try lines.ensureUnusedCapacity(a, 1);
+        lines.appendAssumeCapacity(try lineOf(a, t.items, .cyan));
     }
 
     // ---- footer: totals + namespace ----
     {
-        const ftxt = try std.fmt.allocPrint(a, "{d:.1} r/s in   ns:{s}   {d:.1} r/s out", .{ m.totalRate(.inbound), ns, m.totalRate(.outbound) });
+        const ftxt = try std.fmt.allocPrint(a, "{s} r/s in   ns:{s}   {s} r/s out", .{ in_tot_s, ns, out_tot_s });
         defer a.free(ftxt);
-        try lines.append(a, try lineOf(a, ftxt, .dim));
+        try lines.ensureUnusedCapacity(a, 1);
+        lines.appendAssumeCapacity(try lineOf(a, ftxt, .dim));
     }
 
     return lines.toOwnedSlice(a);

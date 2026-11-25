@@ -20,3 +20,22 @@ test "table renders a header + a peer row per direction" {
     }
     try std.testing.expect(found);
 }
+
+test "table.render does not leak on OOM in header or peerRow" {
+    var m = model.TrafficModel.init(std.testing.allocator, 8);
+    defer m.deinit();
+    try m.setRate(.inbound, "svc-a", "demo", 12.5);
+    try m.setLatency(.inbound, "svc-a", "demo", 3, 25);
+    try m.setRate(.outbound, "svc-b", "demo", 2_500_000_000.0);
+    try m.setLatency(.outbound, "svc-b", "demo", 10, 3_000_000.0);
+    m.commitTick();
+
+    const run = struct {
+        fn f(alloc: std.mem.Allocator, mdl: *model.TrafficModel) !void {
+            const lines = try table.render(alloc, mdl);
+            table.freeLines(alloc, lines);
+        }
+    }.f;
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{&m});
+}
