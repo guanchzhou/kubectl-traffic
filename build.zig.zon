@@ -4,7 +4,10 @@
     .fingerprint = 0x3342f690dde1ed1c,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .zig_klient = .{ .path = "../zig-klient" },
+        .zig_klient = .{
+            .url = "https://github.com/guanchzhou/zig-klient/archive/e115603f88cfd972cdc2127c27e3ac0b1847d6f0.tar.gz",
+            .hash = "zig_klient-0.11.0-h5gJXkJDIwDCpMnloGMUzgJgaVxCwJ2wvc72E_I8EZmx",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tests" },
 }
